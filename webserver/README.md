@@ -21,18 +21,6 @@ ab -n 10000 -c 100 -k http://127.0.0.1:8080/
 - QPS: 16718
 - 平均响应: 5.98ms
 
-## 项目结构
-.
-├── include/          # 头文件
-├── src/              # 源文件
-│   ├── main.c
-│   ├── server.c
-│   ├── http.c
-│   └── utils.c
-├── Makefile
-├── README.md
-└── index.html
-
 ## 技术要点
 - Epoll 边缘触发 + 非阻塞 I/O
 - `sendfile` 零拷贝传输
