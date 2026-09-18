@@ -1,159 +1,275 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <sys/epoll.h>
-#include <sys/stat.h>
 #include <errno.h>
+#include <signal.h>
+#include <limits.h>
+#include <stdint.h>
+#include <time.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 
 #include "server.h"
+#include "conn.h"
 #include "http.h"
+#include "db.h"
 #include "utils.h"
 
-#define MAX_EVENTS 64
-#define PORT 8080
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
-int main()
+#define MAX_EVENTS 64
+#define MAX_CONNS 1024
+#define DEFAULT_PORT 8080
+#define DEFAULT_IDLE_TIMEOUT 30
+#define DEFAULT_LOG_MAX_BYTES (10UL * 1024 * 1024)
+
+static volatile sig_atomic_t g_stop;
+
+static void handle_signal(int sig)
 {
-    // 创建监听套接字（封装在 server.c 中）
-    int listen_fd = create_server(PORT);
-    if (listen_fd < 0)
+    (void)sig;
+    g_stop = 1;
+}
+
+static int parse_int_env(const char *value, int min, int max, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || v < min || v > max)
+        return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_size_env(const char *value, size_t *out)
+{
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' ||
+        v > (unsigned long long)SIZE_MAX)
+        return -1;
+    *out = (size_t)v;
+    return 0;
+}
+
+static void accept_all(int listen_fd, int epoll_fd)
+{
+    for (;;)
     {
-        fprintf(stderr, "服务器启动失败\n");
+        struct sockaddr_storage addr;
+        socklen_t addrlen = sizeof(addr);
+        int fd = accept4(listen_fd, (struct sockaddr *)&addr, &addrlen,
+                         SOCK_NONBLOCK | SOCK_CLOEXEC);
+
+        if (fd < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            if (errno == EMFILE || errno == ENFILE)
+            {
+                perror("accept");
+                usleep(50000);
+                break;
+            }
+            perror("accept");
+            break;
+        }
+
+        char client_ip[INET_ADDRSTRLEN] = "unknown";
+        if (addr.ss_family == AF_INET)
+        {
+            struct sockaddr_in *in = (struct sockaddr_in *)&addr;
+            if (inet_ntop(AF_INET, &in->sin_addr,
+                          client_ip, sizeof(client_ip)) == NULL)
+                memcpy(client_ip, "unknown", 8);
+        }
+
+        if (conn_count() >= MAX_CONNS)
+        {
+            static const char body[] = "<h1>503 Service Unavailable</h1>\n";
+            char header[512];
+            int header_len = http_format_header(header, sizeof(header), 503,
+                                                "text/html; charset=utf-8",
+                                                sizeof(body) - 1, 0, NULL);
+            if (header_len > 0)
+            {
+                send(fd, header, (size_t)header_len, MSG_NOSIGNAL);
+                send(fd, body, sizeof(body) - 1, MSG_NOSIGNAL);
+            }
+            close(fd);
+            continue;
+        }
+
+        if (conn_create(epoll_fd, fd, client_ip) == NULL)
+            close(fd);
+    }
+}
+
+int main(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0)
+    {
+        perror("sigaction");
         return 1;
     }
 
-    // 创建 epoll 实例
-    int epoll_fd = epoll_create1(0);
+    int port = DEFAULT_PORT;
+    const char *port_env = getenv("PORT");
+    if (port_env != NULL && parse_int_env(port_env, 1, 65535, &port) < 0)
+    {
+        fprintf(stderr, "无效 PORT: %s\n", port_env);
+        return 1;
+    }
+
+    int idle_timeout = DEFAULT_IDLE_TIMEOUT;
+    const char *timeout_env = getenv("CONN_IDLE_TIMEOUT");
+    if (timeout_env != NULL &&
+        parse_int_env(timeout_env, 1, 3600, &idle_timeout) < 0)
+    {
+        fprintf(stderr, "无效 CONN_IDLE_TIMEOUT: %s\n", timeout_env);
+        return 1;
+    }
+
+    size_t log_max_bytes = DEFAULT_LOG_MAX_BYTES;
+    const char *log_max_env = getenv("LOG_MAX_BYTES");
+    if (log_max_env != NULL &&
+        parse_size_env(log_max_env, &log_max_bytes) < 0)
+    {
+        fprintf(stderr, "无效 LOG_MAX_BYTES: %s，使用默认值\n", log_max_env);
+        log_max_bytes = DEFAULT_LOG_MAX_BYTES;
+    }
+
+    const char *log_path = getenv("LOG_PATH");
+    if (log_path == NULL || log_path[0] == '\0')
+        log_path = "access.log";
+
+    char docroot[PATH_MAX];
+    const char *root_env = getenv("WEBSERVER_ROOT");
+    if (realpath(root_env ? root_env : ".", docroot) == NULL)
+    {
+        fprintf(stderr, "无效 WEBSERVER_ROOT: %s\n", strerror(errno));
+        return 1;
+    }
+
+    if (conn_init(docroot) < 0)
+    {
+        fprintf(stderr, "无法打开 docroot: %s\n", docroot);
+        return 1;
+    }
+
+    if (log_init(log_path, log_max_bytes) < 0)
+        fprintf(stderr, "警告: 无法打开访问日志 %s，日志将关闭\n", log_path);
+
+    /* MySQL 在后台连接/刷新，不阻塞静态服务启动 */
+    if (db_start() < 0)
+        fprintf(stderr, "警告: MySQL 后台刷新未启动，/users 将返回 503\n");
+
+    int listen_fd = create_server(port);
+    if (listen_fd < 0)
+    {
+        fprintf(stderr, "服务器启动失败\n");
+        db_stop();
+        log_close();
+        conn_cleanup();
+        return 1;
+    }
+
+    int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd < 0)
     {
         perror("epoll_create1");
         close(listen_fd);
+        db_stop();
+        log_close();
+        conn_cleanup();
         return 1;
     }
 
-    // 将 listen_fd 注册到 epoll（边缘触发）
     struct epoll_event ev;
-    ev.events = EPOLLIN | EPOLLET;
-    ev.data.fd = listen_fd;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN; /* 监听 fd 使用水平触发，EMFILE 时可重试 */
+    ev.data.ptr = NULL;
     if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &ev) < 0)
     {
         perror("epoll_ctl: listen_fd");
         close(listen_fd);
         close(epoll_fd);
+        db_stop();
+        log_close();
+        conn_cleanup();
         return 1;
     }
 
-    printf("HTTP 服务器已启动: http://localhost:%d\n", PORT);
+    printf("HTTP 服务器已启动: http://localhost:%d (docroot=%s, log=%s)\n",
+           port, docroot, log_path);
 
-    // 事件循环
     struct epoll_event events[MAX_EVENTS];
-    while (1)
+    time_t last_sweep = time(NULL);
+    while (!g_stop)
     {
-        int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+        int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, 1000);
         if (nfds < 0)
         {
+            if (errno == EINTR)
+                continue;
             perror("epoll_wait");
             break;
         }
 
         for (int i = 0; i < nfds; i++)
         {
-            int fd = events[i].data.fd;
+            conn_t *c = events[i].data.ptr;
+            uint32_t evs = events[i].events;
 
-            // 如果是监听套接字，接受新连接
-            if (fd == listen_fd)
+            if (c == NULL)
             {
-                while (1)
-                {
-                    struct sockaddr_in client_addr;
-                    socklen_t client_len = sizeof(client_addr);
-                    int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
-                    if (client_fd < 0)
-                    {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK)
-                        {
-                            break; // 已读完所有等待连接
-                        }
-                        perror("accept");
-                        break;
-                    }
-                    printf("新连接 (fd=%d)\n", client_fd);
-                    set_nonblocking(client_fd);
-                    ev.events = EPOLLIN | EPOLLET;
-                    ev.data.fd = client_fd;
-                    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &ev) < 0)
-                    {
-                        perror("epoll_ctl: client_fd");
-                        close(client_fd);
-                    }
-                }
+                accept_all(listen_fd, epoll_fd);
+                continue;
             }
-            // 如果是客户端套接字，处理 HTTP 请求
-            else
+
+            if (evs & (EPOLLERR | EPOLLHUP))
             {
-                char buffer[1024];
-                ssize_t n = read(fd, buffer, sizeof(buffer) - 1);
-                if (n <= 0)
-                {
-                    close(fd);
-                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                    printf("fd=%d 关闭\n", fd);
-                    continue;
-                }
-                buffer[n] = '\0';
-
-                // 解析请求行
-                char method[16], path[256], version[16];
-                sscanf(buffer, "%s %s %s", method, path, version);
-
-                // 提取文件名（去掉开头的 /）
-                char *filename = path;
-                if (filename[0] == '/')
-                    filename++;
-
-                // 安全检查：防止目录穿越
-                if (strstr(filename, ".."))
-                {
-                    send_http_response(fd, "403 Forbidden", "text/html",
-                                       "<h1>403 Forbidden</h1>", 21);
-                    close(fd);
-                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                    continue;
-                }
-
-                // 默认首页
-                if (strlen(filename) == 0)
-                {
-                    filename = "index.html";
-                }
-
-                // 尝试打开文件
-                struct stat st;
-                if (stat(filename, &st) == 0 && S_ISREG(st.st_mode))
-                {
-                    size_t file_size = st.st_size;
-                    log_access(method, path, 200, file_size);
-                    sendfile_response(fd, "200 OK", get_content_type(filename),
-                                      filename, file_size);
-                }
-                else
-                {
-                    log_access(method, path, 404, 0);
-                    send_http_response(fd, "404 Not Found", "text/html",
-                                       "<h1>404 Not Found</h1>", 21);
-                }
-
-                close(fd);
-                epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                printf("响应已发送, fd=%d 关闭\n", fd);
+                conn_destroy(c);
+                continue;
             }
+
+            int r = conn_drive(c);
+            if (r != 0)
+                conn_destroy(c);
+        }
+
+        time_t now = time(NULL);
+        if (now - last_sweep >= 1)
+        {
+            conn_sweep(now, idle_timeout);
+            last_sweep = now;
         }
     }
 
-    // 清理（正常情况下不会执行到这里）
+    conn_destroy_all();
+    db_stop();
+    log_close();
+    conn_cleanup();
     close(listen_fd);
     close(epoll_fd);
     return 0;

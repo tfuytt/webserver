@@ -1,95 +1,58 @@
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/stat.h>
-#include <sys/sendfile.h>
-#include <time.h>
-#include <errno.h>
 
 #include "http.h"
-#include "utils.h"
 
-void send_http_response(int client_fd, const char *status, const char *content_type, const char *body, size_t body_len)
+const char *http_status_text(int status)
 {
-    char header[512];
-    snprintf(header, sizeof(header),
-             "HTTP/1.1 %s\r\n"
-             "Content-Type: %s\r\n"
-             "Content-Length: %zu\r\n"
-             "Connection: close\r\n"
-             "\r\n",
-             status, content_type, body_len);
-    write(client_fd, header, strlen(header));
-    write(client_fd, body, body_len);
+    switch (status)
+    {
+    case 200:
+        return "OK";
+    case 206:
+        return "Partial Content";
+    case 400:
+        return "Bad Request";
+    case 403:
+        return "Forbidden";
+    case 404:
+        return "Not Found";
+    case 405:
+        return "Method Not Allowed";
+    case 414:
+        return "URI Too Long";
+    case 416:
+        return "Range Not Satisfiable";
+    case 431:
+        return "Request Header Fields Too Large";
+    case 500:
+        return "Internal Server Error";
+    case 503:
+        return "Service Unavailable";
+    case 505:
+        return "HTTP Version Not Supported";
+    default:
+        return "Unknown";
+    }
 }
 
-void sendfile_response(int client_fd, const char *status, const char *content_type, const char *filename, size_t file_len)
+int http_format_header(char *buf, size_t cap, int status,
+                       const char *content_type, size_t content_length,
+                       int keep_alive, const char *extra_headers)
 {
-    char header[512];
-    snprintf(header, sizeof(header),
-             "HTTP/1.1 %s\r\n"
-             "Content-Type: %s\r\n"
-             "Content-Length: %zu\r\n"
-             "Connection: close\r\n"
-             "\r\n",
-             status, content_type, file_len);
-    write(client_fd, header, strlen(header));
-
-    int fd = open(filename, O_RDONLY);
-    if (fd < 0)
-    {
-        return;
-    }
-
-    off_t offset = 0;
-    size_t remaining = file_len;
-    while (remaining > 0)
-    {
-        ssize_t sent = sendfile(client_fd, fd, &offset, remaining);
-        if (sent <= 0)
-        {
-            break;
-        }
-        remaining -= sent;
-    }
-
-    close(fd);
-}
-
-int read_file_to_body(const char *filename, char **out_body, size_t *out_len)
-{
-    int fd = open(filename, O_RDONLY);
-    if (fd < 0)
-    {
+    int n = snprintf(buf, cap,
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "%s"
+                     "Connection: %s\r\n"
+                     "\r\n",
+                     status, http_status_text(status), content_type,
+                     content_length, extra_headers ? extra_headers : "",
+                     keep_alive ? "keep-alive" : "close");
+    if (n < 0 || (size_t)n >= cap)
         return -1;
-    }
-
-    off_t size = lseek(fd, 0, SEEK_END);
-    lseek(fd, 0, SEEK_SET);
-
-    char *body = malloc(size + 1);
-    if (!body)
-    {
-        close(fd);
-        return -1;
-    }
-
-    ssize_t n = read(fd, body, size);
-    close(fd);
-
-    if (n < 0)
-    {
-        free(body);
-        return -1;
-    }
-
-    body[n] = '\0';
-    *out_body = body;
-    *out_len = n;
-    return 0;
+    return n;
 }
 
 const char *get_content_type(const char *filename)
