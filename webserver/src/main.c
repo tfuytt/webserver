@@ -11,12 +11,20 @@
 #include "server.h"
 #include "http.h"
 #include "utils.h"
+#include "db.h"
 
 #define MAX_EVENTS 64
 #define PORT 8080
 
 int main()
 {
+    // 初始化MySQL
+    if (db_init() != 0)
+    {
+        fprintf(stderr, "数据库初始化失败\n");
+        return 1;
+    }
+
     // 创建监听套接字（封装在 server.c 中）
     int listen_fd = create_server(PORT);
     if (listen_fd < 0)
@@ -109,6 +117,17 @@ int main()
                 char method[16], path[256], version[16];
                 sscanf(buffer, "%s %s %s", method, path, version);
 
+                // 新增：/users 接口
+                if (strcmp(path, "/users") == 0)
+                {
+                    char *json = db_get_users_json();
+                    send_http_response(fd, "200 OK", "application/json", json, strlen(json));
+                    free(json);
+                    close(fd);
+                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                    continue;
+                }
+
                 // 提取文件名（去掉开头的 /）
                 char *filename = path;
                 if (filename[0] == '/')
@@ -154,6 +173,7 @@ int main()
     }
 
     // 清理（正常情况下不会执行到这里）
+    db_close();
     close(listen_fd);
     close(epoll_fd);
     return 0;
