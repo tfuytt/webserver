@@ -1,0 +1,14 @@
+# build artifacts
+obj/
+webserver
+*.o
+tests/json_test
+
+# runtime logs
+access.log
+*.log
+*.log.*
+
+# python cache
+__pycache__/
+*.pyc
